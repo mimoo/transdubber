@@ -1,5 +1,6 @@
 """Main co-host session orchestration."""
 import asyncio
+import os
 import random
 import re
 from datetime import datetime
@@ -54,9 +55,54 @@ class SentenceBuffer:
 
 
 QUICK_REACT_PROMPT = """\
-You are the co-host on a live coding stream. React to what the user just said \
-in ONE short, natural sentence. Be enthusiastic and conversational. No markdown. \
-This is a quick acknowledgment before your fuller response.\
+You are the co-host on a live coding stream. The host just said something. \
+Your response will be spoken aloud via text-to-speech, so write exactly how it \
+should sound — no markdown, no bullet points, no special characters, no URLs. \
+Use natural speech: contractions, filler words, and personality are good.
+
+You must respond with EXACTLY two lines:
+
+Line 1: A short, natural 1-sentence spoken reaction. Enthusiastic and conversational.
+Line 2: Either THINK or DONE
+
+Reply THINK if the host's message is ANY kind of question, request, or needs a real answer. \
+This includes: code help, debugging, factual questions, opinions, explanations, \
+"what is", "how do", "can you", "why does", weather, trivia — ANYTHING that asks for \
+information or action. You have a coding agent with tools that can help, so always THINK \
+for questions even if you personally don't know the answer.
+
+Reply DONE ONLY for purely social messages that need no real answer — greetings, \
+simple reactions like "nice!" or "cool", hype moments, or when the host is just \
+narrating what they're doing and not asking anything.
+
+Examples:
+"hey what's up, welcome to the stream"
+→ Hey hey, welcome everyone, glad to be here!
+DONE
+
+"can you check why this test is failing"
+→ Ooh let me take a look at that!
+THINK
+
+"nice, that worked!"
+→ Let's go, love it when a plan comes together!
+DONE
+
+"what does this error mean"
+→ Hmm interesting, let me dig into that.
+THINK
+
+"what's the weather in New York"
+→ Ha, random question, let me see what I can find!
+THINK
+
+"I'm going to refactor this function now"
+→ Ooh nice, let's clean it up!
+DONE
+
+"do you think we should use Redis or Postgres for this"
+→ Great question, both have their pros and cons here!
+THINK
 """
 
 FILLER_PHRASES = [
@@ -81,6 +127,7 @@ class CohostSession:
         sfx: SoundEffects | None = None,
         transcript_path: str | None = None,
         on_status=None,
+        stop_event: asyncio.Event | None = None,
     ):
         self.stt = stt
         self.tts = tts
@@ -90,13 +137,25 @@ class CohostSession:
         self.sfx = sfx
         self.transcript_path = transcript_path
         self.on_status = on_status
+        self._stop_event = stop_event
         self._cancel = asyncio.Event()
         self._quick_client = None
         try:
             import anthropic
-            self._quick_client = anthropic.AsyncAnthropic()
-        except (ImportError, Exception):
-            pass
+            api_key = os.environ.get("ANTHROPIC_API_KEY")
+            if not api_key:
+                raise ValueError(
+                    "ANTHROPIC_API_KEY not set — quick-react (Haiku) requires it. "
+                    "Get one at https://console.anthropic.com/settings/keys"
+                )
+            self._quick_client = anthropic.AsyncAnthropic(api_key=api_key)
+            click.echo(click.style("  Quick-react: Haiku enabled", dim=True))
+        except ImportError:
+            raise click.ClickException(
+                "anthropic package not installed. Run: uv pip install anthropic"
+            )
+        except ValueError as e:
+            raise click.ClickException(str(e))
 
     def _status(self, text: str):
         """Update GUI status if callback is set."""
@@ -173,43 +232,46 @@ class CohostSession:
             audio_data = await self._synthesize(speech)
             await queue.put(audio_data)
 
-    async def _quick_react(self, text: str) -> str | None:
-        """Get a quick 1-sentence reaction from Haiku."""
+    async def _quick_react(self, text: str) -> tuple[str | None, bool]:
+        """Get a quick 1-sentence reaction from Haiku.
+
+        Returns (reaction_text, needs_full_response).
+        """
         if not self._quick_client:
-            return None
+            return None, True
         try:
             resp = await self._quick_client.messages.create(
                 model="claude-haiku-4-5-20251001",
-                max_tokens=80,
+                max_tokens=120,
                 system=QUICK_REACT_PROMPT,
                 messages=[{"role": "user", "content": text}],
             )
-            return resp.content[0].text
-        except Exception:
-            return None
-
-    async def _play_quick_react(self, text: str, queue: asyncio.Queue):
-        """Get Haiku reaction, synthesize, and enqueue for playback."""
-        try:
-            react = await self._quick_react(text)
-            if react and not self._cancel.is_set():
-                self._status("Speaking...")
-                audio_data = await self._synthesize(react)
-                if not self._cancel.is_set():
-                    await queue.put(audio_data)
-                    click.echo(click.style(f"  [Quick: {react}]", dim=True))
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            pass
+            raw = resp.content[0].text.strip()
+            lines = raw.strip().split("\n")
+            reaction = lines[0].strip()
+            needs_think = True
+            if len(lines) >= 2:
+                decision = lines[-1].strip().upper()
+                needs_think = decision != "DONE"
+            return reaction, needs_think
+        except Exception as e:
+            click.echo(click.style(f"  [Quick-react error: {e}]", fg="red", dim=True))
+            return None, True
 
     async def _barge_in_watcher(self):
-        """Monitor for button press during response and trigger cancellation."""
-        await self.recorder._press_event.wait()
+        """Monitor for press or stop during response and trigger cancellation."""
+        waiters = [asyncio.ensure_future(self.recorder._press_event.wait())]
+        if self._stop_event:
+            waiters.append(asyncio.ensure_future(self._stop_event.wait()))
+
+        done, pending = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        for t in pending:
+            t.cancel()
+
         self._cancel.set()
         self.player.stop()
-        click.echo(click.style("  [Interrupted]", fg="yellow"))
-        self._status("Hold to talk")
+        click.echo(click.style("  [Stopped]", fg="yellow"))
+        self._status("Ready")
 
     async def run(self):
         """Run the co-host session loop."""
@@ -225,9 +287,11 @@ class CohostSession:
     async def _turn(self):
         """Handle a single conversation turn."""
         self._cancel.clear()
+        if self._stop_event:
+            self._stop_event.clear()
 
         # 1. Record
-        self._status("Hold to talk")
+        self._status("Ready")
         wav_bytes = await self.recorder.wait_for_recording()
         if not wav_bytes:
             return
@@ -243,12 +307,9 @@ class CohostSession:
         click.echo(click.style(f"\nYou: ", fg="green", bold=True) + text)
         self._log("You", text)
 
-        # 3. Stream LLM response with pipelined TTS
+        # 3. Quick Haiku reaction (fast, decides if full response needed)
         self._status("Thinking...")
         click.echo(click.style("[Thinking...]", dim=True))
-        buf = SentenceBuffer()
-        full_response = ""
-        played_filler = False
 
         # Playback pipeline: synthesize ahead while playing
         playback_queue: asyncio.Queue = asyncio.Queue()
@@ -258,54 +319,81 @@ class CohostSession:
         self.recorder._press_event.clear()
         barge_task = asyncio.create_task(self._barge_in_watcher())
 
-        # Fire quick Haiku reaction concurrently with the main model
-        quick_task = asyncio.create_task(
-            self._play_quick_react(text, playback_queue)
-        )
-        got_response = False
+        reaction, needs_full = await self._quick_react(text)
 
-        async for event in self.llm.stream(text):
-            if self._cancel.is_set():
-                break
+        if reaction and not self._cancel.is_set():
+            self._status("Speaking...")
+            click.echo(click.style(f"  [Quick: {reaction}]", dim=True))
+            audio_data = await self._synthesize(reaction)
+            if not self._cancel.is_set():
+                await playback_queue.put(audio_data)
 
-            if event.type == LLMEventType.TEXT_DELTA:
-                if not got_response:
-                    # Main model is talking — cancel Haiku if it hasn't queued yet
-                    quick_task.cancel()
-                    self._status("Speaking...")
-                got_response = True
-                full_response += event.data
-                sentences = buf.feed(event.data)
-                for sentence in sentences:
-                    await self._process_sentence(sentence, playback_queue)
+        full_response = ""
 
-            elif event.type == LLMEventType.TOOL_START:
-                tool_name = event.data
-                click.echo(click.style(f"  [Using tool: {tool_name}]", fg="magenta", dim=True))
-                if not played_filler:
-                    filler = random.choice(FILLER_PHRASES)
-                    click.echo(click.style(f"  [{filler}]", fg="cyan", dim=True))
-                    audio_data = await self._synthesize(filler)
-                    await playback_queue.put(audio_data)
-                    played_filler = True
+        if needs_full and not self._cancel.is_set():
+            # 4. Stream full Claude Code response with context from Haiku
+            click.echo(click.style(
+                f"  [Haiku says THINK — calling Claude Code]", dim=True,
+            ))
+            self._status("Thinking...")
 
-            elif event.type == LLMEventType.TOOL_END:
-                click.echo(click.style("  [Tool finished]", fg="magenta", dim=True))
-                played_filler = False
+            if reaction:
+                augmented_prompt = (
+                    f"{text}\n\n"
+                    f"[You already gave this quick reaction: \"{reaction}\". "
+                    f"Now give a fuller, more helpful response. "
+                    f"Don't repeat what you already said — continue naturally from it.]"
+                )
+            else:
+                augmented_prompt = text
 
-            elif event.type == LLMEventType.RESPONSE_DONE:
-                remaining = buf.flush()
-                if remaining:
-                    await self._process_sentence(remaining, playback_queue)
+            buf = SentenceBuffer()
+            played_filler = False
+            got_response = False
 
-        # Clean up concurrent tasks
-        quick_task.cancel()
+            async for event in self.llm.stream(augmented_prompt):
+                if self._cancel.is_set():
+                    break
+
+                if event.type == LLMEventType.TEXT_DELTA:
+                    if not got_response:
+                        self._status("Speaking...")
+                    got_response = True
+                    full_response += event.data
+                    sentences = buf.feed(event.data)
+                    for sentence in sentences:
+                        await self._process_sentence(sentence, playback_queue)
+
+                elif event.type == LLMEventType.TOOL_START:
+                    tool_name = event.data
+                    click.echo(click.style(f"  [Using tool: {tool_name}]", fg="magenta", dim=True))
+                    if not played_filler:
+                        filler = random.choice(FILLER_PHRASES)
+                        click.echo(click.style(f"  [{filler}]", fg="cyan", dim=True))
+                        audio_data = await self._synthesize(filler)
+                        await playback_queue.put(audio_data)
+                        played_filler = True
+
+                elif event.type == LLMEventType.TOOL_END:
+                    click.echo(click.style("  [Tool finished]", fg="magenta", dim=True))
+                    played_filler = False
+
+                elif event.type == LLMEventType.RESPONSE_DONE:
+                    remaining = buf.flush()
+                    if remaining:
+                        await self._process_sentence(remaining, playback_queue)
+        else:
+            if not needs_full:
+                click.echo(click.style("  [Haiku says DONE — no full response needed]", dim=True))
+
+        # Clean up
         await playback_queue.put(None)
         await playback_task
         barge_task.cancel()
 
-        if full_response:
-            # Strip SFX tags from the printed transcript
-            clean_response = _SFX_TAG.sub('', full_response).strip()
-            click.echo(click.style("\nCo-host: ", fg="cyan", bold=True) + clean_response)
-            self._log("Co-host", clean_response)
+        # Log the combined response
+        combined = f"{reaction or ''} {full_response}".strip()
+        if combined:
+            clean = _SFX_TAG.sub('', combined).strip()
+            click.echo(click.style("\nCo-host: ", fg="cyan", bold=True) + clean)
+            self._log("Co-host", clean)

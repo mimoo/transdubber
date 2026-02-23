@@ -69,7 +69,7 @@ class KokoroTTS(TTSBackend):
 class ElevenLabsTTS(TTSBackend):
     """Cloud TTS via ElevenLabs API."""
 
-    def __init__(self, voice_id: str = "JBFqnCBsd6RMkjVDRZzb", model_id: str = "eleven_turbo_v2_5"):
+    def __init__(self, voice_id: str = "21m00Tcm4TlvDq8ikWAM", model_id: str = "eleven_turbo_v2_5"):
         from elevenlabs.client import ElevenLabs
         api_key = os.environ.get("ELEVENLABS_API_KEY")
         if not api_key:

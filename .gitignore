@@ -16,3 +16,5 @@ wheels/
 
 # Local environment
 .python-version
+.env
+.env~
