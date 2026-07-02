@@ -12,6 +12,17 @@ class TTSBackend(ABC):
     def synthesize(self, text: str) -> tuple[np.ndarray, int]:
         """Synthesize text to audio. Returns (audio_array, sample_rate)."""
 
+    def get_voices(self) -> list[tuple[str, str]]:
+        """Return list of (voice_id, display_name) tuples."""
+        return []
+
+    def get_current_voice(self) -> str | None:
+        """Return the current voice ID."""
+        return None
+
+    def set_voice(self, voice_id: str):
+        """Change the active voice."""
+
 
 class KokoroTTS(TTSBackend):
     """Local TTS via mlx-audio Kokoro model."""
@@ -40,36 +51,46 @@ class KokoroTTS(TTSBackend):
 
         audio = results[0].audio
         if isinstance(audio, mx.array):
-            audio = np.array(audio.tolist(), dtype=np.float32)
+            audio = np.asarray(audio.astype(mx.float32))
         else:
-            audio = np.array(audio, dtype=np.float32)
+            audio = np.asarray(audio, dtype=np.float32)
 
         return audio, self.sample_rate
+
+    VOICES = [
+        ("af_heart", "Heart (American Female)"),
+        ("af_bella", "Bella (American Female)"),
+        ("af_nicole", "Nicole (American Female)"),
+        ("af_sarah", "Sarah (American Female)"),
+        ("af_sky", "Sky (American Female)"),
+        ("am_adam", "Adam (American Male)"),
+        ("am_michael", "Michael (American Male)"),
+        ("bf_emma", "Emma (British Female)"),
+        ("bf_isabella", "Isabella (British Female)"),
+        ("bm_george", "George (British Male)"),
+        ("bm_lewis", "Lewis (British Male)"),
+    ]
+
+    def get_voices(self) -> list[tuple[str, str]]:
+        return self.VOICES
+
+    def get_current_voice(self) -> str:
+        return self.voice
+
+    def set_voice(self, voice_id: str):
+        self.voice = voice_id
 
     @staticmethod
     def list_voices():
         """List available Kokoro voices."""
-        voices = [
-            ("af_heart", "American Female - Heart (default)"),
-            ("af_bella", "American Female - Bella"),
-            ("af_nicole", "American Female - Nicole"),
-            ("af_sarah", "American Female - Sarah"),
-            ("af_sky", "American Female - Sky"),
-            ("am_adam", "American Male - Adam"),
-            ("am_michael", "American Male - Michael"),
-            ("bf_emma", "British Female - Emma"),
-            ("bf_isabella", "British Female - Isabella"),
-            ("bm_george", "British Male - George"),
-            ("bm_lewis", "British Male - Lewis"),
-        ]
-        for vid, desc in voices:
+        for vid, desc in KokoroTTS.VOICES:
             print(f"  {vid:16} {desc}")
 
 
 class ElevenLabsTTS(TTSBackend):
     """Cloud TTS via ElevenLabs API."""
 
-    def __init__(self, voice_id: str = "21m00Tcm4TlvDq8ikWAM", model_id: str = "eleven_turbo_v2_5"):
+    def __init__(self, voice_id: str = "k8tadX1CY82RBq6KcX5x", model_id: str = "eleven_flash_v2_5"):
         from elevenlabs.client import ElevenLabs
         api_key = os.environ.get("ELEVENLABS_API_KEY")
         if not api_key:
@@ -81,6 +102,16 @@ class ElevenLabsTTS(TTSBackend):
         self.model_id = model_id
         self.sample_rate = 22050
 
+    def _voice_settings(self):
+        """Voice settings tuned for expressive co-host delivery."""
+        from elevenlabs import VoiceSettings
+        return VoiceSettings(
+            stability=0.3,           # lower = more expressive variation
+            similarity_boost=0.75,   # keep voice identity
+            style=0.6,              # higher = more dramatic delivery
+            use_speaker_boost=True,  # enhance clarity
+        )
+
     def synthesize(self, text: str) -> tuple[np.ndarray, int]:
         """Synthesize text using ElevenLabs."""
         response = self.client.text_to_speech.convert(
@@ -88,12 +119,23 @@ class ElevenLabsTTS(TTSBackend):
             text=text,
             model_id=self.model_id,
             output_format="pcm_22050",
+            voice_settings=self._voice_settings(),
         )
         # Response is an iterator of bytes
         pcm_bytes = b"".join(response)
         # Convert int16 PCM to float32
         audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
         return audio, self.sample_rate
+
+    def get_voices(self) -> list[tuple[str, str]]:
+        response = self.client.voices.get_all()
+        return [(v.voice_id, v.name) for v in response.voices]
+
+    def get_current_voice(self) -> str:
+        return self.voice_id
+
+    def set_voice(self, voice_id: str):
+        self.voice_id = voice_id
 
     def list_voices(self):
         """List available ElevenLabs voices."""

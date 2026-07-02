@@ -21,6 +21,7 @@ dependencies = [
 improve = ["anthropic>=0.77.0"]
 cohost = [
     "anthropic>=0.77.0",
+    "customtkinter>=5.2.0",
     "groq>=0.25.0",
     "pynput>=1.7.7",
     "sounddevice>=0.5.0",
@@ -42,3 +43,8 @@ cohost = "cohost.cli:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]

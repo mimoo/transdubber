@@ -1,5 +1,6 @@
 """Main co-host session orchestration."""
 import asyncio
+import contextlib
 import os
 import random
 import re
@@ -7,7 +8,7 @@ from datetime import datetime
 
 import click
 
-from .audio import AudioPlayer
+from .audio import AudioPlayer, ThinkingSound
 from .llm import ClaudeLLM, LLMEventType
 from .sfx import SoundEffects
 from .stt import GroqSTT
@@ -15,6 +16,35 @@ from .tts import TTSBackend
 
 # Matches [SFX:name] tags in LLM output
 _SFX_TAG = re.compile(r'\[SFX:(\w+)\]')
+
+# Markdown patterns to strip before TTS
+_MD_PATTERNS = [
+    (re.compile(r'```[\s\S]*?```'), ''),              # fenced code blocks
+    (re.compile(r'`([^`]+)`'), r'\1'),                 # inline code
+    (re.compile(r'\[([^\]]+)\]\([^)]+\)'), r'\1'),     # [text](url) → text
+    (re.compile(r'\[(\d+)\]'), ''),                    # reference markers [1]
+    (re.compile(r'^#{1,6}\s+', re.MULTILINE), ''),     # headers
+    (re.compile(r'^\s*[-*+]\s+', re.MULTILINE), ''),   # bullet points
+    (re.compile(r'^\s*\d+\.\s+', re.MULTILINE), ''),   # numbered lists
+    (re.compile(r'^\s*>\s?', re.MULTILINE), ''),        # blockquotes
+    (re.compile(r'\*\*([^*]+)\*\*'), r'\1'),           # **bold**
+    (re.compile(r'__([^_]+)__'), r'\1'),               # __bold__
+    (re.compile(r'\*([^*]+)\*'), r'\1'),               # *italic*
+    (re.compile(r'_([^_\s][^_]*)_'), r'\1'),           # _italic_
+    (re.compile(r'~~([^~]+)~~'), r'\1'),               # ~~strikethrough~~
+    (re.compile(r'^---+$', re.MULTILINE), ''),          # horizontal rules
+]
+
+
+def _clean_for_tts(text: str) -> str:
+    """Strip markdown formatting so TTS reads clean natural text."""
+    for pattern, replacement in _MD_PATTERNS:
+        text = pattern.sub(replacement, text)
+    # Collapse multiple whitespace / blank lines into single space
+    text = re.sub(r'\n{2,}', '. ', text)
+    text = re.sub(r'\n', ' ', text)
+    text = re.sub(r'\s{2,}', ' ', text)
+    return text.strip()
 
 
 class SentenceBuffer:
@@ -128,6 +158,11 @@ class CohostSession:
         transcript_path: str | None = None,
         on_status=None,
         stop_event: asyncio.Event | None = None,
+        on_chat=None,
+        on_chat_start=None,
+        on_chat_append=None,
+        on_chat_end=None,
+        quick_model: str = "claude-haiku-4-5-20251001",
     ):
         self.stt = stt
         self.tts = tts
@@ -137,8 +172,18 @@ class CohostSession:
         self.sfx = sfx
         self.transcript_path = transcript_path
         self.on_status = on_status
+        self.on_chat = on_chat
+        self.on_chat_start = on_chat_start
+        self.on_chat_append = on_chat_append
+        self.on_chat_end = on_chat_end
         self._stop_event = stop_event
         self._cancel = asyncio.Event()
+        self._thinking_sound = ThinkingSound()
+        self._quick_model = quick_model
+        # When True and playback is idle, the playback worker runs the
+        # thinking pad (set while waiting on the LLM or a tool call).
+        self._thinking_wanted = False
+        self._stream_started = False
         self._quick_client = None
         try:
             import anthropic
@@ -162,6 +207,11 @@ class CohostSession:
         if self.on_status:
             self.on_status(text)
 
+    def _chat(self, role: str, text: str):
+        """Send chat message to GUI if callback is set."""
+        if self.on_chat:
+            self.on_chat(role, text)
+
     def _log(self, role: str, text: str):
         """Append to transcript file if configured."""
         if not self.transcript_path:
@@ -170,20 +220,80 @@ class CohostSession:
         with open(self.transcript_path, "a") as f:
             f.write(f"[{ts}] {role}: {text}\n")
 
+    def _stream_start(self, role: str):
+        if self.on_chat_start:
+            self.on_chat_start(role)
+
+    def _stream_append(self, text: str):
+        if self.on_chat_append:
+            self.on_chat_append(text)
+
+    def _stream_end(self):
+        if self.on_chat_end:
+            self.on_chat_end()
+
     async def _playback_worker(self, queue: asyncio.Queue):
-        """Drain the playback queue, playing audio segments sequentially."""
+        """Drain the playback queue, playing audio segments sequentially.
+
+        Also owns the thinking pad and the Thinking/Speaking status: the pad
+        runs whenever playback is idle and the LLM is still working, and
+        stops (with a short CoreAudio settle) before any speech plays.
+        """
+        speaking = False
         while True:
+            if (queue.empty() and self._thinking_wanted
+                    and not self._cancel.is_set()):
+                if not self._thinking_sound.active:
+                    self._thinking_sound.start()
+                    self._status("Thinking...")
+                speaking = False
             item = await queue.get()
             if item is None:  # sentinel
                 break
             if self._cancel.is_set():
                 continue  # drain remaining items without playing
+            if self._thinking_sound.active:
+                self._thinking_sound.stop()
+                await asyncio.sleep(0.05)  # let CoreAudio settle
+                speaking = False
+            if not speaking:
+                self._status("Speaking...")
+                speaking = True
             audio, sr = item
             await self.player.play(audio, sr)
 
+    async def _synth_worker(self, sentence_queue: asyncio.Queue,
+                            playback_queue: asyncio.Queue):
+        """Turn queued sentences into audio without blocking LLM streaming."""
+        try:
+            while True:
+                item = await sentence_queue.get()
+                if item is None:  # sentinel
+                    break
+                if self._cancel.is_set():
+                    continue
+                try:
+                    await self._process_sentence(item, playback_queue)
+                except Exception as e:
+                    click.echo(click.style(f"  [TTS error: {e}]", fg="red", dim=True))
+        finally:
+            await playback_queue.put(None)
+
+    async def _emit(self, sentence: str, sentence_queue: asyncio.Queue):
+        """Show a sentence in the GUI stream and queue it for synthesis."""
+        clean = _SFX_TAG.sub('', sentence).strip()
+        if clean:
+            if not self._stream_started:
+                self._stream_start("Co-host")
+                self._stream_started = True
+            else:
+                self._stream_append(" ")
+            self._stream_append(clean)
+        await sentence_queue.put(sentence)
+
     async def _synthesize(self, text: str) -> tuple:
         """Run TTS synthesis in executor."""
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, self.tts.synthesize, text)
 
     async def _generate_sfx(self, name: str) -> tuple | None:
@@ -194,7 +304,7 @@ class CohostSession:
         description = DEFAULT_EFFECTS.get(name)
         if not description:
             return None
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         try:
             return await loop.run_in_executor(None, self.sfx.generate, description)
         except Exception as e:
@@ -202,19 +312,21 @@ class CohostSession:
             return None
 
     async def _process_sentence(self, text: str, queue: asyncio.Queue):
-        """Process a sentence: extract SFX tags, synthesize speech, enqueue all."""
+        """Process a sentence: extract SFX tags, clean markdown, synthesize speech, enqueue all."""
         sfx_matches = list(_SFX_TAG.finditer(text))
         if not sfx_matches:
-            # No SFX — just synthesize the whole sentence
-            audio_data = await self._synthesize(text)
-            await queue.put(audio_data)
+            # No SFX — clean and synthesize the whole sentence
+            clean = _clean_for_tts(text)
+            if clean:
+                audio_data = await self._synthesize(clean)
+                await queue.put(audio_data)
             return
 
         # Split around SFX tags and interleave speech + effects
         last_end = 0
         for match in sfx_matches:
             # Speech before the tag
-            speech = text[last_end:match.start()].strip()
+            speech = _clean_for_tts(text[last_end:match.start()])
             if speech:
                 audio_data = await self._synthesize(speech)
                 await queue.put(audio_data)
@@ -227,12 +339,16 @@ class CohostSession:
             last_end = match.end()
 
         # Speech after the last tag
-        speech = text[last_end:].strip()
+        speech = _clean_for_tts(text[last_end:])
         if speech:
             audio_data = await self._synthesize(speech)
             await queue.put(audio_data)
 
-    async def _quick_react(self, text: str) -> tuple[str | None, bool]:
+    async def _quick_react(
+        self,
+        text: str,
+        history_context: str | None = None,
+    ) -> tuple[str | None, bool]:
         """Get a quick 1-sentence reaction from Haiku.
 
         Returns (reaction_text, needs_full_response).
@@ -240,11 +356,19 @@ class CohostSession:
         if not self._quick_client:
             return None, True
         try:
+            user_content = text
+            if history_context:
+                user_content = (
+                    "Recent transcript context:\n"
+                    f"{history_context}\n\n"
+                    "Latest host message:\n"
+                    f"{text}"
+                )
             resp = await self._quick_client.messages.create(
-                model="claude-haiku-4-5-20251001",
+                model=self._quick_model,
                 max_tokens=120,
                 system=QUICK_REACT_PROMPT,
-                messages=[{"role": "user", "content": text}],
+                messages=[{"role": "user", "content": user_content}],
             )
             raw = resp.content[0].text.strip()
             lines = raw.strip().split("\n")
@@ -269,6 +393,7 @@ class CohostSession:
             t.cancel()
 
         self._cancel.set()
+        self._thinking_sound.stop()
         self.player.stop()
         click.echo(click.style("  [Stopped]", fg="yellow"))
         self._status("Ready")
@@ -278,7 +403,16 @@ class CohostSession:
         self.recorder.start()
         try:
             while True:
-                await self._turn()
+                try:
+                    await self._turn()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    # A transient API/audio failure should not kill the show.
+                    click.echo(click.style(f"\n[Turn error: {e}]", fg="red"))
+                    self._thinking_sound.stop()
+                    self.player.stop()
+                    self._status("Ready")
         except KeyboardInterrupt:
             click.echo(click.style("\n[Goodbye!]", dim=True))
         finally:
@@ -299,101 +433,160 @@ class CohostSession:
         # 2. Transcribe
         self._status("Transcribing...")
         click.echo(click.style("[Transcribing...]", dim=True))
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         text = await loop.run_in_executor(None, self.stt.transcribe, wav_bytes)
         if not text:
             click.echo(click.style("[No speech detected]", dim=True))
             return
-        click.echo(click.style(f"\nYou: ", fg="green", bold=True) + text)
+        click.echo(click.style("\nYou: ", fg="green", bold=True) + text)
         self._log("You", text)
+        self._chat("You", text)
 
-        # 3. Quick Haiku reaction (fast, decides if full response needed)
+        # 3. Pipeline: LLM sentences -> synthesis -> playback, all overlapped.
+        self._thinking_wanted = True
+        self._stream_started = False
         self._status("Thinking...")
         click.echo(click.style("[Thinking...]", dim=True))
 
-        # Playback pipeline: synthesize ahead while playing
+        sentence_queue: asyncio.Queue = asyncio.Queue()
         playback_queue: asyncio.Queue = asyncio.Queue()
         playback_task = asyncio.create_task(self._playback_worker(playback_queue))
+        synth_task = asyncio.create_task(
+            self._synth_worker(sentence_queue, playback_queue),
+        )
 
         # Clear any leftover press events and start barge-in monitor
         self.recorder._press_event.clear()
         barge_task = asyncio.create_task(self._barge_in_watcher())
 
-        reaction, needs_full = await self._quick_react(text)
+        reaction = None
+        full_parts: list[str] = []
+        try:
+            history_context = self.llm.history_for_quick_react()
+            reaction, needs_full = await self._quick_react(
+                text, history_context=history_context,
+            )
+            if self._cancel.is_set():
+                needs_full = False
 
-        if reaction and not self._cancel.is_set():
-            self._status("Speaking...")
-            click.echo(click.style(f"  [Quick: {reaction}]", dim=True))
-            audio_data = await self._synthesize(reaction)
-            if not self._cancel.is_set():
-                await playback_queue.put(audio_data)
+            if reaction and not self._cancel.is_set():
+                click.echo(click.style(f"  [Quick: {reaction}]", dim=True))
+                if not needs_full:
+                    self._thinking_wanted = False
+                await self._emit(reaction, sentence_queue)
 
-        full_response = ""
-
-        if needs_full and not self._cancel.is_set():
-            # 4. Stream full Claude Code response with context from Haiku
-            click.echo(click.style(
-                f"  [Haiku says THINK — calling Claude Code]", dim=True,
-            ))
-            self._status("Thinking...")
-
-            if reaction:
-                augmented_prompt = (
-                    f"{text}\n\n"
-                    f"[You already gave this quick reaction: \"{reaction}\". "
-                    f"Now give a fuller, more helpful response. "
-                    f"Don't repeat what you already said — continue naturally from it.]"
+            if needs_full and not self._cancel.is_set():
+                # 4. Stream the full Claude Code response. This starts while
+                # the quick reaction is still being synthesized/played, so the
+                # CLI spin-up cost hides behind speech already in flight.
+                click.echo(click.style(
+                    "  [Haiku says THINK — calling Claude Code]", dim=True,
+                ))
+                continuation_hint = None
+                if reaction:
+                    continuation_hint = (
+                        f'You already gave this quick reaction: "{reaction}". '
+                        "Continue naturally from that without repeating it."
+                    )
+                consumer = asyncio.create_task(
+                    self._consume_llm(text, continuation_hint,
+                                      sentence_queue, full_parts),
                 )
-            else:
-                augmented_prompt = text
-
-            buf = SentenceBuffer()
-            played_filler = False
-            got_response = False
-
-            async for event in self.llm.stream(augmented_prompt):
-                if self._cancel.is_set():
-                    break
-
-                if event.type == LLMEventType.TEXT_DELTA:
-                    if not got_response:
-                        self._status("Speaking...")
-                    got_response = True
-                    full_response += event.data
-                    sentences = buf.feed(event.data)
-                    for sentence in sentences:
-                        await self._process_sentence(sentence, playback_queue)
-
-                elif event.type == LLMEventType.TOOL_START:
-                    tool_name = event.data
-                    click.echo(click.style(f"  [Using tool: {tool_name}]", fg="magenta", dim=True))
-                    if not played_filler:
-                        filler = random.choice(FILLER_PHRASES)
-                        click.echo(click.style(f"  [{filler}]", fg="cyan", dim=True))
-                        audio_data = await self._synthesize(filler)
-                        await playback_queue.put(audio_data)
-                        played_filler = True
-
-                elif event.type == LLMEventType.TOOL_END:
-                    click.echo(click.style("  [Tool finished]", fg="magenta", dim=True))
-                    played_filler = False
-
-                elif event.type == LLMEventType.RESPONSE_DONE:
-                    remaining = buf.flush()
-                    if remaining:
-                        await self._process_sentence(remaining, playback_queue)
-        else:
-            if not needs_full:
-                click.echo(click.style("  [Haiku says DONE — no full response needed]", dim=True))
-
-        # Clean up
-        await playback_queue.put(None)
-        await playback_task
-        barge_task.cancel()
+                cancel_waiter = asyncio.create_task(self._cancel.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        {consumer, cancel_waiter},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if consumer in done:
+                        await consumer  # propagate errors to per-turn handler
+                    else:
+                        consumer.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await consumer
+                finally:
+                    cancel_waiter.cancel()
+            elif not needs_full and not self._cancel.is_set():
+                click.echo(click.style(
+                    "  [Haiku says DONE — no full response needed]", dim=True,
+                ))
+        finally:
+            # Drain the pipeline: sentence sentinel -> synth worker forwards a
+            # playback sentinel -> playback worker exits.
+            self._thinking_wanted = False
+            await sentence_queue.put(None)
+            await synth_task
+            await playback_task
+            self._thinking_sound.stop()
+            barge_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await barge_task
+            if self._stream_started:
+                self._stream_end()
 
         # Log the combined response
+        full_response = "".join(full_parts)
         combined = f"{reaction or ''} {full_response}".strip()
         if combined:
             clean = _SFX_TAG.sub('', combined).strip()
             click.echo(click.style("\nCo-host: ", fg="cyan", bold=True) + clean)
             self._log("Co-host", clean)
+            # Only use append_chat fallback if streaming is not available
+            if not self.on_chat_start:
+                self._chat("Co-host", clean)
+            self.llm.add_turn("user", text)
+            self.llm.add_turn("assistant", clean)
+        else:
+            self.llm.add_turn("user", text)
+
+    async def _consume_llm(self, text: str, continuation_hint: str | None,
+                           sentence_queue: asyncio.Queue,
+                           full_parts: list[str]):
+        """Stream the Claude Code response into the sentence queue."""
+        buf = SentenceBuffer()
+        played_filler = False
+        got_text_since_tool = False
+
+        gen = self.llm.stream(text, continuation_hint=continuation_hint)
+        try:
+            async for event in gen:
+                if self._cancel.is_set():
+                    break
+
+                if event.type == LLMEventType.TEXT_DELTA:
+                    got_text_since_tool = True
+                    self._thinking_wanted = False
+                    full_parts.append(event.data)
+                    for sentence in buf.feed(event.data):
+                        await self._emit(sentence, sentence_queue)
+
+                elif event.type == LLMEventType.TOOL_START:
+                    tool_name = event.data
+                    click.echo(click.style(
+                        f"  [Using tool: {tool_name}]", fg="magenta", dim=True,
+                    ))
+                    # Flush any remaining text the agent said before this tool
+                    remaining = buf.flush()
+                    if remaining:
+                        await self._emit(remaining, sentence_queue)
+                    # If the agent didn't narrate before the tool, play a
+                    # filler (audio only — not shown in the transcript).
+                    if not played_filler and not got_text_since_tool:
+                        filler = random.choice(FILLER_PHRASES)
+                        click.echo(click.style(f"  [{filler}]", fg="cyan", dim=True))
+                        await sentence_queue.put(filler)
+                        played_filler = True
+                    self._thinking_wanted = True
+
+                elif event.type == LLMEventType.TOOL_END:
+                    click.echo(click.style("  [Tool finished]", fg="magenta", dim=True))
+                    played_filler = False
+                    got_text_since_tool = False
+
+                elif event.type == LLMEventType.RESPONSE_DONE:
+                    remaining = buf.flush()
+                    if remaining:
+                        await self._emit(remaining, sentence_queue)
+        finally:
+            # Closing the generator kills the claude subprocess on barge-in.
+            await gen.aclose()

@@ -52,6 +52,12 @@ clone REF_AUDIO REF_TEXT TEXT:
 clone-segment REF_AUDIO REF_TEXT TEXT START="0" DURATION="10":
     uv run transdub-clone --ref-audio {{REF_AUDIO}} --ref-text "{{REF_TEXT}}" --text "{{TEXT}}" --start {{START}} --duration {{DURATION}}
 
+# === CO-HOST ===
+
+# Launch the voice co-host (GUI, ElevenLabs TTS, sound effects)
+cohost *ARGS:
+    uv run cohost --gui --tts elevenlabs --sfx {{ARGS}}
+
 # === HELP ===
 
 # Show available recipes
